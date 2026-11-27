@@ -40,6 +40,13 @@ from shared.csn_paths import (
 from scripts.csn_data import load_csn_dataset
 from scripts.csn_retriever import CSNRetriever
 from scripts.csn_ce_rerank import load_csn_cross_encoder, rerank_candidates
+from scripts.csn_eval_integrity import (
+    audit_file as _audit_gt_integrity,
+    check_pool_k,
+    final_rank_for_metrics,
+    gt_rank_after_pick,
+    retrieval_only_reason,
+)
 
 _CODE_SEARCH_USE_CE = False
 
@@ -133,23 +140,6 @@ def _ground_truth_index(candidates: List[Dict[str, Any]], ground_truth_url: str)
         if c.get("url") == ground_truth_url:
             return i
     return -1
-
-
-def _llm_stage_rank(
-    pool: List[Dict[str, Any]],
-    best_idx: int,
-    ground_truth_url: str,
-    gt_rank_in_pool: int,
-) -> int:
-    """GT rank after rerank, -1 if GT not in pool (avoid bogus rank that inflates MRR)."""
-    n = len(pool)
-    if gt_rank_in_pool < 0 or gt_rank_in_pool >= n:
-        return -1
-    if 0 <= best_idx < n and (
-        pool[best_idx].get("url") == ground_truth_url or best_idx == gt_rank_in_pool
-    ):
-        return 0
-    return int(gt_rank_in_pool)
 
 
 def _refined_search_query_from_parsed(parsed: dict) -> str:
@@ -574,10 +564,12 @@ def _empty_stages(
         "edge_rank": edge_rank,
         "ce_rank": -1,
         "ollama_rank": -1,
-        "ollama_verified": False,
+        "ollama_parsed": False,
         "ollama_ok": False,
+        "ollama_pick_idx": None,
         "cloud_rank": -1,
-        "cloud_verified": False,
+        "cloud_parsed": False,
+        "cloud_pick_idx": None,
         "cloud_fallback_reason": cloud_fallback_reason,
     }
 
@@ -637,6 +629,7 @@ async def _no_edge_cloud_rescue(
     idx: int,
     nl_query: str,
     ground_truth_url: str,
+    edge_rank: int,
     orchestrator: Orchestrator,
     config: dict,
     pl: Dict[str, Any],
@@ -644,8 +637,15 @@ async def _no_edge_cloud_rescue(
     search_lock: Optional[asyncio.Lock],
     lat: Optional[Dict[str, float]] = None,
     t0: Optional[float] = None,
-) -> Dict[str, Any]:
-    """Cloud rescue when GT is absent from the first retrieve_k shortlist (oracle path)."""
+) -> Optional[Dict[str, Any]]:
+    """Cloud rescue when GT is absent from the first retrieve_k shortlist (oracle path).
+
+    Explicitly non-deployable: it runs only with ``--oracle-routing`` and treats a missing
+    ground truth as a failed first retrieval.  Returns ``None`` when GT was retrieved, in
+    which case the caller continues on the normal path.
+    """
+    if edge_rank >= 0:
+        return None
     if lat is None:
         lat = {"bi_encoder_ms": 0.0, "ollama_ms": 0.0, "cloud_ms": 0.0}
     if t0 is None:
@@ -665,10 +665,12 @@ async def _no_edge_cloud_rescue(
                 "edge_rank": -1,
                 "ce_rank": -1,
                 "ollama_rank": -1,
-                "ollama_verified": False,
+                "ollama_parsed": False,
                 "ollama_ok": False,
+                "ollama_pick_idx": None,
                 "cloud_rank": -1,
-                "cloud_verified": False,
+                "cloud_parsed": False,
+                "cloud_pick_idx": None,
                 "cloud_fallback_reason": "budget_no_edge_rescue",
             },
             lat,
@@ -677,7 +679,8 @@ async def _no_edge_cloud_rescue(
 
     cloud_client = orchestrator.cloud_factory.get_client()
     cloud_rank = -1
-    cloud_verified = False
+    cloud_parsed = False
+    cloud_pick_idx: Optional[int] = None
     cloud_fallback_reason = "no_edge_rescue_pending"
     profile: CodeSearchLangProfile = pl["lang_profile"]
 
@@ -751,12 +754,11 @@ async def _no_edge_cloud_rescue(
         if best_c is None:
             print(f"  analyze_query {idx}: no_edge 解救云返回无有效 best_candidate_index")
             cloud_fallback_reason = "no_edge_rescue_cloud_invalid_parse"
-            cloud_verified = False
+            cloud_parsed = False
         else:
-            cloud_rank = _llm_stage_rank(
-                rescue_pool, best_c, ground_truth_url, gt_in_pool
-            )
-            cloud_verified = True
+            cloud_rank = gt_rank_after_pick(gt_in_pool, best_c, len(rescue_pool))
+            cloud_parsed = True
+            cloud_pick_idx = best_c
             cloud_fallback_reason = "cloud_success_no_edge_rescue"
             await orchestrator.budget_controller.record_expense(
                 est_cloud_cost,
@@ -768,7 +770,8 @@ async def _no_edge_cloud_rescue(
             )
     except Exception as e:
         print(f"  analyze_query {idx} no_edge cloud rescue error: {e}")
-        cloud_verified = False
+        cloud_parsed = False
+        cloud_pick_idx = None
         cloud_rank = -1
         cloud_fallback_reason = "no_edge_rescue_cloud_api_error"
 
@@ -779,10 +782,12 @@ async def _no_edge_cloud_rescue(
             "edge_rank": -1,
             "ce_rank": -1,
             "ollama_rank": -1,
-            "ollama_verified": False,
+            "ollama_parsed": False,
             "ollama_ok": False,
+            "ollama_pick_idx": None,
             "cloud_rank": cloud_rank,
-            "cloud_verified": cloud_verified,
+            "cloud_parsed": cloud_parsed,
+            "cloud_pick_idx": cloud_pick_idx,
             "cloud_fallback_reason": cloud_fallback_reason,
         },
         lat,
@@ -872,10 +877,13 @@ async def analyze_query(
                     candidates_wide = await asyncio.to_thread(_sync_search_only)
             lat["bi_encoder_ms"] += (time.perf_counter() - _tb) * 1000.0
             edge_rank = _ground_truth_index(candidates_wide, ground_truth_url)
-            edge_hit = edge_rank >= 0
-            if not edge_hit:
-                return _fin(_empty_stages(idx, False, -1, "no_edge_hit"))
-            return _fin(_empty_stages(idx, True, edge_rank, "skip_cloud"))
+            # Retrieval only: no later stage exists.  GT is read to score and label the
+            # record; whether it was retrieved decides nothing about execution.
+            return _fin(
+                _empty_stages(
+                    idx, edge_rank >= 0, edge_rank, retrieval_only_reason(edge_rank)
+                )
+            )
 
         _tb = time.perf_counter()
         if pl.get("no_bi_encoder"):
@@ -908,18 +916,21 @@ async def analyze_query(
             and bi_score_margin < score_margin_threshold
         )
 
-        if not edge_hit:
-            if pl.get("bi_ce_only") or pl.get("bi_ollama_only"):
-                return _empty_stages(idx, False, -1, "no_edge_hit")
-            # no_edge cloud rescue only when --oracle-routing
-            if not pl.get("enable_cloud_rescue", True) or not pl.get(
-                "oracle_routing", False
-            ):
-                return _fin(_empty_stages(idx, False, -1, "no_edge_hit"))
-            return await _no_edge_cloud_rescue(
+        # GT integrity: whether the ground truth is in the shortlist must not change
+        # which stages run.  Deployable runs and the always-cloud baseline therefore
+        # continue below for every query (a GT-absent query just scores 0).  Ablations
+        # also continue, so their cost includes GT-absent queries like a real deployment.
+        # The only GT-driven branch is the oracle upper bound, behind --oracle-routing.
+        if (
+            not (pl.get("bi_ce_only") or pl.get("bi_ollama_only"))
+            and pl.get("oracle_routing", False)
+            and pl.get("enable_cloud_rescue", True)
+        ):
+            rescued = await _no_edge_cloud_rescue(
                 idx,
                 nl_query,
                 ground_truth_url,
+                edge_rank,
                 orchestrator,
                 config,
                 pl,
@@ -928,6 +939,8 @@ async def analyze_query(
                 lat=lat,
                 t0=t0,
             )
+            if rescued is not None:  # gt-audit: allow oracle-only
+                return _fin(rescued)
 
         if search_lock is not None:
             async with search_lock:
@@ -944,21 +957,25 @@ async def analyze_query(
             return _fin(
                 {
                     "query_idx": idx,
-                    "edge_hit": True,
+                    "edge_hit": edge_hit,
                     "edge_rank": edge_rank,
                     "ce_rank": ce_rank,
                     "ollama_rank": -1,
-                    "ollama_verified": False,
+                    "ollama_parsed": False,
                     "ollama_ok": False,
+                    "ollama_pick_idx": None,
                     "cloud_rank": -1,
-                    "cloud_verified": False,
+                    "cloud_parsed": False,
+                    "cloud_pick_idx": None,
                     "cloud_fallback_reason": "bi_ce_only",
                 }
             )
 
         ollama_rank = -1
-        ollama_verified = False
+        ollama_parsed = False
         ollama_ok = False
+        # Index the edge SLM picked (None = no usable index).  Logged for auditing.
+        ollama_pick_idx: Optional[int] = None
         pre_cloud_trigger = "none"
 
         if pl.get("skip_ollama"):
@@ -986,18 +1003,18 @@ async def analyze_query(
                     if wants_escalation:
                         pre_cloud_trigger = "ollama_needs_escalation"
                         if best_o is not None:
-                            ollama_rank = _llm_stage_rank(
-                                pool, best_o, ground_truth_url, ce_rank
-                            )
-                            ollama_verified = True
+                            # Scored like any reranking pick: the pick moves to top-1, so a wrong
+                            # pick ranked after the GT pushes it down one slot.
+                            ollama_rank = gt_rank_after_pick(ce_rank, best_o, len(pool))
+                            ollama_parsed = True
+                            ollama_pick_idx = best_o
                         print(
                             f"  analyze_query {idx}: Ollama needs_escalation=true，触发云端重排"
                         )
                     elif best_o is not None:
-                        ollama_rank = _llm_stage_rank(
-                            pool, best_o, ground_truth_url, ce_rank
-                        )
-                        ollama_verified = True
+                        ollama_rank = gt_rank_after_pick(ce_rank, best_o, len(pool))
+                        ollama_parsed = True
+                        ollama_pick_idx = best_o
                         ollama_ok = True
                         pre_cloud_trigger = "none"
                     else:
@@ -1014,14 +1031,16 @@ async def analyze_query(
             return _fin(
                 {
                     "query_idx": idx,
-                    "edge_hit": True,
+                    "edge_hit": edge_hit,
                     "edge_rank": edge_rank,
                     "ce_rank": ce_rank,
                     "ollama_rank": ollama_rank,
-                    "ollama_verified": ollama_verified,
+                    "ollama_parsed": ollama_parsed,
+                    "ollama_pick_idx": ollama_pick_idx,
                     "ollama_ok": ollama_ok,
                     "cloud_rank": -1,
-                    "cloud_verified": False,
+                    "cloud_parsed": False,
+                    "cloud_pick_idx": None,
                     "cloud_fallback_reason": _cfr,
                     "bi_top1_score": bi_top1_score,
                     "bi_topk_score": bi_topk_score,
@@ -1030,7 +1049,9 @@ async def analyze_query(
             )
 
         cloud_rank = -1
-        cloud_verified = False
+        cloud_parsed = False
+        # Index the cloud LLM picked (None = not invoked or no usable index).
+        cloud_pick_idx: Optional[int] = None
         cloud_fallback_reason = "none"
 
         force_cloud = bool(pl.get("force_cloud", False))
@@ -1063,15 +1084,26 @@ async def analyze_query(
                     best_c = _valid_best_candidate_index(parsed, len(pool))
                     if best_c is None:
                         print(
-                            f"  analyze_query {idx}: 云端返回无有效 best_candidate_index，不计费"
+                        f"  analyze_query {idx}: cloud returned no usable index; keeping the current "
+                        "order (the API call completed and is charged)"
                         )
                         cloud_fallback_reason = "cloud_invalid_parse_low_margin"
-                        cloud_verified = False
-                    else:
-                        cloud_rank = _llm_stage_rank(
-                            pool, best_c, ground_truth_url, ce_rank
+                        cloud_parsed = False
+                        cloud_pick_idx = None
+                        from shared.prompts import estimate_cost
+                        # Tokens were consumed even though the output was unusable: charge the call.
+                        await orchestrator.budget_controller.record_expense(
+                            estimate_cost(cloud_prompt, int(response.get("tokens") or 0), cloud_client.model),
+                            orchestrator.cloud_factory.default_provider,
+                            cloud_client.model,
+                            int(response.get("tokens") or 0),
+                            "code_search_rerank_low_margin",
+                            details=f"query={idx}",
                         )
-                        cloud_verified = True
+                    else:
+                        cloud_rank = gt_rank_after_pick(ce_rank, best_c, len(pool))
+                        cloud_parsed = True
+                        cloud_pick_idx = best_c
                         cloud_fallback_reason = "cloud_success_low_margin"
                         from shared.prompts import estimate_cost
                         _est = estimate_cost(
@@ -1121,15 +1153,26 @@ async def analyze_query(
                     best_c = _valid_best_candidate_index(parsed, len(pool))
                     if best_c is None:
                         print(
-                            f"  analyze_query {idx}: 云端返回无有效 best_candidate_index，不计费"
+                        f"  analyze_query {idx}: cloud returned no usable index; keeping the current "
+                        "order (the API call completed and is charged)"
                         )
                         cloud_fallback_reason = "cloud_invalid_parse"
-                        cloud_verified = False
-                    else:
-                        cloud_rank = _llm_stage_rank(
-                            pool, best_c, ground_truth_url, ce_rank
+                        cloud_parsed = False
+                        cloud_pick_idx = None
+                        from shared.prompts import estimate_cost
+                        # Tokens were consumed even though the output was unusable: charge the call.
+                        await orchestrator.budget_controller.record_expense(
+                            estimate_cost(cloud_prompt, int(response.get("tokens") or 0), cloud_client.model),
+                            orchestrator.cloud_factory.default_provider,
+                            cloud_client.model,
+                            int(response.get("tokens") or 0),
+                            "code_search_rerank",
+                            details=f"query={idx}",
                         )
-                        cloud_verified = True
+                    else:
+                        cloud_rank = gt_rank_after_pick(ce_rank, best_c, len(pool))
+                        cloud_parsed = True
+                        cloud_pick_idx = best_c
                         cloud_fallback_reason = "cloud_success_after_fallback"
                         from shared.prompts import estimate_cost
                         _est = estimate_cost(
@@ -1152,14 +1195,16 @@ async def analyze_query(
         return _fin(
             {
                 "query_idx": idx,
-                "edge_hit": True,
+                "edge_hit": edge_hit,
                 "edge_rank": edge_rank,
                 "ce_rank": ce_rank,
                 "ollama_rank": ollama_rank,
-                "ollama_verified": ollama_verified,
+                "ollama_parsed": ollama_parsed,
+                "ollama_pick_idx": ollama_pick_idx,
                 "ollama_ok": ollama_ok,
                 "cloud_rank": cloud_rank,
-                "cloud_verified": cloud_verified,
+                "cloud_parsed": cloud_parsed,
+                "cloud_pick_idx": cloud_pick_idx,
                 "cloud_fallback_reason": cloud_fallback_reason,
                 "bi_top1_score": bi_top1_score,
                 "bi_topk_score": bi_topk_score,
@@ -1176,43 +1221,27 @@ async def analyze_query(
                 "edge_rank": edge_rank,
                 "ce_rank": -1,
                 "ollama_rank": -1,
-                "ollama_verified": False,
+                "ollama_parsed": False,
                 "ollama_ok": False,
+                "ollama_pick_idx": None,
                 "cloud_rank": -1,
-                "cloud_verified": False,
+                "cloud_parsed": False,
+                "cloud_pick_idx": None,
                 "cloud_fallback_reason": "pipeline_exception",
             }
         )
 
 
-def _pipeline_final_rank_for_metrics(
-    r: Dict[str, Any], *, skip_cloud: bool, bi_ce_only: bool = False
-) -> int:
-    """Final 0-based GT rank matching edge–cloud combined MRR; -1 if the pipeline has no valid output."""
-    if skip_cloud:
-        if r.get("edge_hit") and int(r.get("edge_rank", -1)) >= 0:
-            return int(r["edge_rank"])
-        return -1
-    if bi_ce_only:
-        if not r.get("edge_hit"):
-            return -1
-        cr = int(r.get("ce_rank", -1))
-        return cr if cr >= 0 else -1
-    edge_rank = int(r.get("edge_rank", -1)) if r.get("edge_hit") else -1
-
-    if r.get("cloud_verified") and int(r.get("cloud_rank", -1)) >= 0:
-        return int(r["cloud_rank"])
-
-    if r.get("ollama_verified") and int(r.get("ollama_rank", -1)) >= 0:
-        return int(r["ollama_rank"])
-
-    if r.get("ollama_ok") and int(r.get("ollama_rank", -1)) >= 0:
-        return int(r["ollama_rank"])
-
-    return edge_rank if edge_rank >= 0 else -1
 
 
 async def run_evaluation(args: argparse.Namespace, config: dict):
+    # Refuse to run if this script lets the ground truth drive any stage decision.
+    _gt_findings = _audit_gt_integrity(__file__)
+    if _gt_findings:
+        print("Error: ground-truth integrity audit failed for " + str(__file__))
+        for _f in _gt_findings:
+            print("  " + _f)
+        return
     orchestrator = Orchestrator(config)
     lang = str(args.language).strip().lower()
     try:
@@ -1327,6 +1356,19 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             score_margin_threshold = float(args.score_margin_threshold)
         oracle_routing = bool(getattr(args, "oracle_routing", False))
 
+        try:
+            check_pool_k(
+                retrieve_k,
+                llm_pool_k,
+                allow_mismatch=bool(getattr(args, "allow_pool_k_mismatch", False))
+                # --bi-ce-only / --bi-ollama-only force pool_k = top-k further below.
+                or bool(getattr(args, "bi_ce_only", False))
+                or bool(getattr(args, "bi_ollama_only", False)),
+            )
+        except ValueError as _e:
+            print(f"Error: {_e}")
+            return
+
         ce_model = None
         skip_cloud = bool(getattr(args, "skip_cloud", False))
         bi_ce_only = bool(getattr(args, "bi_ce_only", False))
@@ -1439,7 +1481,11 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             else:
                 cloud_note = "; cloud on failure or needs_escalation"
             if getattr(args, "no_cloud_rescue", False) or not oracle_routing:
-                rescue_txt = "no_edge_hit: no cloud rescue"
+                rescue_txt = (
+                    "no_edge_hit: GT-absent queries run the same stages as every other "
+                    "query (deployable / always-cloud baseline); --oracle-routing adds "
+                    "the upper-bound cloud rescue"
+                )
             elif cloud_rescue_refine:
                 rescue_txt = (
                     f"no_edge_hit -> cloud refine + bi-encoder top-{cloud_rescue_k} "
@@ -1500,6 +1546,11 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
         for sub in nested:
             results.extend(sub)
         results.sort(key=lambda r: r["query_idx"])
+        # Score the list the pipeline actually returns; stored per query for auditing.
+        for _r in results:
+            _r["final_rank"] = final_rank_for_metrics(
+                _r, skip_cloud=skip_cloud, bi_ce_only=bi_ce_only
+            )
             
         # Calculate metrics (Edge@K: is GT in the top K of retrieve_k bi-encoder results?)
         eval_k = int(args.top_k)
@@ -1537,8 +1588,8 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
                 if crank >= 0:
                     cloud_mrr += 1.0 / (crank + 1)
 
-            # Edge–cloud combined MRR: same as _pipeline_final_rank_for_metrics
-            fr = _pipeline_final_rank_for_metrics(
+            # Edge–cloud combined MRR: GT rank in the list the pipeline returns
+            fr = final_rank_for_metrics(
                 r, skip_cloud=skip_cloud, bi_ce_only=bi_ce_only
             )
             if fr == 0:
@@ -1551,7 +1602,7 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             1
             for r in results
             if 0
-            <= _pipeline_final_rank_for_metrics(
+            <= final_rank_for_metrics(
                 r, skip_cloud=skip_cloud, bi_ce_only=bi_ce_only
             )
             < eval_k
@@ -1600,8 +1651,20 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             sum(1 for r in results if r.get("ollama_ok")) / n if n else 0.0
         )
         cloud_call_rate = (
-            sum(1 for r in results if r.get("cloud_verified")) / n if n else 0.0
+            sum(1 for r in results if r.get("cloud_parsed")) / n if n else 0.0
         )
+        # Picks that parsed but are not the ground truth.  These *do* lower MRR: the
+        # Picks that parsed but are not the ground truth.  These can lower MRR: the picked
+        # candidate becomes top-1, and the GT drops one slot whenever it was ranked after
+        # the pick (a pick ranked before the GT leaves the GT position unchanged).
+        cloud_wrong_pick_count = sum(
+            1 for r in results if r.get("cloud_parsed") and int(r.get("cloud_rank", -1)) > 0
+        )
+        ollama_wrong_pick_count = sum(
+            1 for r in results if r.get("ollama_parsed") and int(r.get("ollama_rank", -1)) > 0
+        )
+        # GT absent from the shortlist: these queries still went through every stage.
+        gt_absent_count = sum(1 for r in results if not r.get("edge_hit"))
         # Cloud call rate: cloud API was actually invoked (incl. parse errors or API errors, excluding budget block)
         _CLOUD_API_INVOKED = frozenset(
             {
@@ -1625,7 +1688,11 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
         if not skip_cloud and not bi_ce_only:
             print(f"Ollama OK rate (no cloud needed): {ollama_ok_rate*100:.2f}%")
             if not bi_ollama_only:
-                print(f"Cloud call success rate (verified): {cloud_call_rate*100:.2f}%")
+                # "parsed" only means a usable index came back; correctness is in the MRR.
+                print(f"Cloud parse rate (usable index, not correctness): {cloud_call_rate*100:.2f}%")
+            print(f"Cloud wrong picks (parsed but not GT): {cloud_wrong_pick_count}/{n}")
+            print(f"Ollama wrong picks (parsed but not GT): {ollama_wrong_pick_count}/{n}")
+            print(f"GT-absent queries (scored 0, all stages still run): {gt_absent_count}/{n}")
             print("cloud_fallback_reason breakdown:", dict(cfr_counter))
 
         print("\n--- Edge–cloud combined summary ---")
@@ -1712,6 +1779,9 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             "edge_cloud_combined_success_at_k": edge_cloud_combined_success_at_k,
             "ollama_ok_rate": ollama_ok_rate,
             "cloud_call_rate": cloud_call_rate,
+            "cloud_wrong_pick_count": cloud_wrong_pick_count,
+            "ollama_wrong_pick_count": ollama_wrong_pick_count,
+            "gt_absent_query_count": gt_absent_count,
             "cloud_invocation_count": cloud_invocation_count,
             "cloud_invocation_rate": cloud_invocation_rate,
             "cloud_fallback_breakdown": dict(cfr_counter),
@@ -1829,6 +1899,12 @@ def main():
         type=int,
         default=None,
         help="Ollama/cloud candidate pool cap (actual pool = min(this, retrieve_k), retrieve_k = --top-k)",
+    )
+    parser.add_argument(
+        "--allow-pool-k-mismatch",
+        action="store_true",
+        help="Let the LLM see fewer candidates than --top-k (small-pool ablation only; "
+        "such runs are not comparable with full-pool runs)",
     )
     parser.add_argument(
         "--bi-ollama-only",
