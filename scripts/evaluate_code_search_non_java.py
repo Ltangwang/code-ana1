@@ -1636,6 +1636,38 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             asyncio.Lock() if len(partitions) > 1 else None
         )
 
+        # Periodic checkpoint.  The final result file is written only after the last query,
+        # so a long run that is interrupted (instance restart, storage blip) would lose
+        # everything.  Finished records are rewritten to <results-dir>/partial_results_<lang>.jsonl
+        # every --checkpoint-secs seconds (0 disables).  This is a copy for recovery only:
+        # it takes no part in scoring and the final result file is unchanged.
+        checkpoint_secs = float(getattr(args, "checkpoint_secs", 60.0) or 0.0)
+        done_records: List[Dict[str, Any]] = []
+        _ckpt = {"path": None, "t": time.perf_counter()}
+
+        def _write_checkpoint(force: bool = False) -> None:
+            if checkpoint_secs <= 0 or not done_records:
+                return
+            now = time.perf_counter()
+            if not force and now - _ckpt["t"] < checkpoint_secs:
+                return
+            if _ckpt["path"] is None:
+                try:
+                    od = code_search_eval_results_dir(
+                        config, getattr(args, "results_dir", None)
+                    )
+                except Exception as exc:  # never let the checkpoint stop the run
+                    print(f"  checkpoint skipped (no results dir): {exc}")
+                    return
+                od.mkdir(parents=True, exist_ok=True)
+                _ckpt["path"] = Path(od) / f"partial_results_{lang}.jsonl"
+            tmp = Path(str(_ckpt["path"]) + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                for rec in sorted(done_records, key=lambda r: r["query_idx"]):
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            os.replace(tmp, _ckpt["path"])
+            _ckpt["t"] = now
+
         async def _run_partition(
             part: List[Tuple[int, Dict[str, Any]]],
         ) -> List[Dict[str, Any]]:
@@ -1652,6 +1684,8 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
                     search_lock=search_lock,
                 )
                 local.append(res)
+                done_records.append(res)
+                _write_checkpoint()
             return local
 
         with tqdm(total=len(test_queries), desc="Evaluating Code Search") as pbar:
@@ -1665,6 +1699,7 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             nested = await asyncio.gather(
                 *[_run_partition_with_progress(p) for p in partitions]
             )
+        _write_checkpoint(force=True)
         results: List[Dict[str, Any]] = []
         for sub in nested:
             results.extend(sub)
@@ -2080,6 +2115,13 @@ def main():
         dest="edge_score_mode",
         help="Edge SLM scores every candidate 1-10 instead of picking one index; top-1 = highest "
         "score (ties by retrieval order); scores and the top-1/top-2 margin are logged per query",
+    )
+    parser.add_argument(
+        "--checkpoint-secs",
+        type=float,
+        default=60.0,
+        help="Rewrite finished per-query records to partial_results_<lang>.jsonl every N seconds "
+        "(recovery copy only; 0 disables)",
     )
     parser.add_argument("--encode-len", type=int, default=512, help="Code embedding max length")
     parser.add_argument("--query-max-len", type=int, default=512, help="Query encoding max length")
