@@ -41,6 +41,7 @@ from scripts.csn_eval_integrity import (
     check_pool_k,
     final_rank_for_metrics,
     gt_rank_after_pick,
+    override_rank,
     retrieval_only_reason,
 )
 
@@ -595,10 +596,20 @@ async def analyze_query(
     }
 
     def _fin(d: Dict[str, Any]) -> Dict[str, Any]:
+        # Override-guard bookkeeping (None = this stage produced no usable pick).
+        d.setdefault("ollama_override_applied", ollama_override_applied)
+        d.setdefault("ollama_override_veto_reason", ollama_override_veto_reason)
+        d.setdefault("cloud_override_applied", cloud_override_applied)
+        d.setdefault("cloud_override_veto_reason", cloud_override_veto_reason)
         return _attach_latency(d, lat, t0)
 
     edge_hit = False
     edge_rank = -1
+    # Override-guard state (set only when a stage returns a usable pick).
+    ollama_override_applied: Optional[bool] = None
+    ollama_override_veto_reason = "none"
+    cloud_override_applied: Optional[bool] = None
+    cloud_override_veto_reason = "none"
     try:
         nl_query = query_item["nl_query"]
         ground_truth_url = query_item["url"]
@@ -686,6 +697,20 @@ async def analyze_query(
         low_margin_trigger = (
             score_margin_threshold >= 0.0
             and bi_score_margin < score_margin_threshold
+        )
+        # GT-free override guard (csn_eval_integrity.override_allowed).  It can only VETO a
+        # pick -- never choose one -- and never reads the ground truth.  A vetoed pick leaves
+        # the candidate order unchanged.  Defaults = legacy behaviour (every pick applied).
+        _max_promote = pl.get("override_max_promote_rank")
+        _edge_override_policy: Dict[str, Any] = dict(
+            max_promote_rank=None if _max_promote is None else int(_max_promote),
+            low_margin_only=bool(pl.get("edge_override_low_margin_only", False)),
+            low_margin=low_margin_trigger,
+        )
+        _cloud_override_policy: Dict[str, Any] = dict(
+            max_promote_rank=None if _max_promote is None else int(_max_promote),
+            low_margin_only=bool(pl.get("cloud_override_low_margin_only", False)),
+            low_margin=low_margin_trigger,
         )
 
         # GT integrity: whether the ground truth is in the shortlist must not change
@@ -777,14 +802,18 @@ async def analyze_query(
                         if best_o is not None:
                             # Scored like any reranking pick: the pick moves to top-1, so a wrong
                             # pick ranked after the GT pushes it down one slot.
-                            ollama_rank = gt_rank_after_pick(ce_rank, best_o, len(pool))
+                            ollama_rank, ollama_override_applied, ollama_override_veto_reason = override_rank(
+                                ce_rank, best_o, len(pool), **_edge_override_policy
+                            )
                             ollama_parsed = True
                             ollama_pick_idx = best_o
                         print(
                             f"  analyze_query {idx}: Ollama needs_escalation=true，触发云端重排"
                         )
                     elif best_o is not None:
-                        ollama_rank = gt_rank_after_pick(ce_rank, best_o, len(pool))
+                        ollama_rank, ollama_override_applied, ollama_override_veto_reason = override_rank(
+                            ce_rank, best_o, len(pool), **_edge_override_policy
+                        )
                         ollama_parsed = True
                         ollama_pick_idx = best_o
                         ollama_ok = True
@@ -873,7 +902,9 @@ async def analyze_query(
                             details=f"query={idx}",
                         )
                     else:
-                        cloud_rank = gt_rank_after_pick(ce_rank, best_c, len(pool))
+                        cloud_rank, cloud_override_applied, cloud_override_veto_reason = override_rank(
+                            ce_rank, best_c, len(pool), **_cloud_override_policy
+                        )
                         cloud_parsed = True
                         cloud_pick_idx = best_c
                         cloud_fallback_reason = "cloud_success_low_margin"
@@ -942,7 +973,9 @@ async def analyze_query(
                             details=f"query={idx}",
                         )
                     else:
-                        cloud_rank = gt_rank_after_pick(ce_rank, best_c, len(pool))
+                        cloud_rank, cloud_override_applied, cloud_override_veto_reason = override_rank(
+                            ce_rank, best_c, len(pool), **_cloud_override_policy
+                        )
                         cloud_parsed = True
                         cloud_pick_idx = best_c
                         cloud_fallback_reason = "cloud_success_after_fallback"
@@ -1231,6 +1264,9 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             "no_bi_encoder": no_bi_encoder,
             "score_margin_threshold": score_margin_threshold,
             "oracle_routing": oracle_routing,
+            "override_max_promote_rank": getattr(args, "override_max_promote_rank", None),
+            "edge_override_low_margin_only": bool(getattr(args, "edge_override_low_margin_only", False)),
+            "cloud_override_low_margin_only": bool(getattr(args, "cloud_override_low_margin_only", False)),
         }
         if skip_cloud:
             print(
@@ -1438,6 +1474,11 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
         ollama_wrong_pick_count = sum(
             1 for r in results if r.get("ollama_parsed") and int(r.get("ollama_rank", -1)) > 0
         )
+        # Override guard: applied = the pick became top-1; vetoed = usable pick discarded, order kept.
+        edge_override_applied_count = sum(1 for r in results if r.get("ollama_override_applied"))
+        edge_override_vetoed_count = sum(1 for r in results if r.get("ollama_override_applied") is False)
+        cloud_override_applied_count = sum(1 for r in results if r.get("cloud_override_applied"))
+        cloud_override_vetoed_count = sum(1 for r in results if r.get("cloud_override_applied") is False)
         # GT absent from the shortlist: these queries still went through every stage.
         gt_absent_count = sum(1 for r in results if not r.get("edge_hit"))
         # Cloud call rate: cloud API was actually invoked (incl. parse errors or API errors, excluding budget block)
@@ -1467,6 +1508,10 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
                 print(f"Cloud parse rate (usable index, not correctness): {cloud_call_rate*100:.2f}%")
             print(f"Cloud wrong picks (parsed but not GT): {cloud_wrong_pick_count}/{n}")
             print(f"Ollama wrong picks (parsed but not GT): {ollama_wrong_pick_count}/{n}")
+            print(
+                f"Override guard: edge applied {edge_override_applied_count} / vetoed {edge_override_vetoed_count}; "
+                f"cloud applied {cloud_override_applied_count} / vetoed {cloud_override_vetoed_count}"
+            )
             print(f"GT-absent queries (scored 0, all stages still run): {gt_absent_count}/{n}")
             print("cloud_fallback_reason breakdown:", dict(cfr_counter))
 
@@ -1539,6 +1584,10 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             "cloud_call_rate": cloud_call_rate,
             "cloud_wrong_pick_count": cloud_wrong_pick_count,
             "ollama_wrong_pick_count": ollama_wrong_pick_count,
+            "edge_override_applied_count": edge_override_applied_count,
+            "edge_override_vetoed_count": edge_override_vetoed_count,
+            "cloud_override_applied_count": cloud_override_applied_count,
+            "cloud_override_vetoed_count": cloud_override_vetoed_count,
             "gt_absent_query_count": gt_absent_count,
             "cloud_invocation_count": cloud_invocation_count,
             "cloud_invocation_rate": cloud_invocation_rate,
@@ -1778,6 +1827,25 @@ def main():
         type=float,
         default=None,
         help="Cloud if shortlist top1-topK score margin is below this (default: config)",
+    )
+    parser.add_argument(
+        "--override-max-promote-rank",
+        type=int,
+        default=None,
+        help="GT-free override guard: an edge/cloud pick becomes top-1 only if its index in the pool "
+             "is <= this value (0 = never replace the incumbent); a deeper pick is discarded and the order "
+             "is kept. Default: no limit (legacy behaviour).",
+    )
+    parser.add_argument(
+        "--edge-override-low-margin-only",
+        action="store_true",
+        help="GT-free override guard: the edge SLM pick replaces the incumbent only when the retrieval "
+             "score margin is below --score-margin-threshold; otherwise the order is kept.",
+    )
+    parser.add_argument(
+        "--cloud-override-low-margin-only",
+        action="store_true",
+        help="GT-free override guard: same rule for the cloud pick.",
     )
     parser.add_argument(
         "--oracle-routing",

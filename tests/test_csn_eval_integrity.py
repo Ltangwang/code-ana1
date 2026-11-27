@@ -535,3 +535,86 @@ def test_declared_marker_is_only_valid_under_an_oracle_guard():
     )
     findings = ig.audit_source(unguarded, "unguarded.py")
     assert len(findings) == 1 and "outside an" in findings[0]
+
+# ---------------------------------------------------------------------------
+# Override guard: a GT-free veto in front of "the pick becomes top-1"
+# ---------------------------------------------------------------------------
+# the test module never imports the ``scripts`` package on purpose (see _load_integrity):
+# importing it here would make the stub tree below resolve to the real repo.
+override_allowed, override_rank = ig.override_allowed, ig.override_rank
+
+
+def _ref_rank(g, pick, n):
+    """gt_rank_after_pick re-stated independently, as the list operation it is."""
+    order = list(range(n))
+    if pick is not None:
+        order.remove(pick)
+        order.insert(0, pick)
+    return order.index(g) if g in order else -1
+
+
+def test_guard_defaults_reproduce_legacy_pick_semantics():
+    # No policy -> every valid pick is applied, identical to gt_rank_after_pick.
+    for n in (1, 3, 10):
+        for g in range(n):
+            for pick in range(n):
+                assert override_rank(g, pick, n) == (_ref_rank(g, pick, n), True, "applied")
+
+
+def test_guard_decision_does_not_depend_on_ground_truth():
+    # Same pick, same policy: applied/reason identical for every possible GT position.
+    for pick in range(10):
+        for m in (None, 0, 1, 3, 9):
+            outs = {override_rank(g, pick, 10, max_promote_rank=m)[1:] for g in range(10)}
+            assert len(outs) == 1, (pick, m, outs)
+
+
+def test_depth_cap_vetoes_deep_picks_and_keeps_the_list_unchanged():
+    # pick 7, cap 3 -> vetoed: GT keeps its slot even though 7 > GT would have cost one slot.
+    assert override_rank(0, 7, 10, max_promote_rank=3) == (0, False, "promote_depth")
+    assert override_rank(4, 7, 10, max_promote_rank=3) == (4, False, "promote_depth")
+    # picks within the cap behave like legacy
+    # pick 3 is within the cap, so it is applied -- and being a wrong pick ranked after
+    # the GT (at 0) it costs exactly one slot.
+    assert override_rank(0, 3, 10, max_promote_rank=3) == (1, True, "applied")
+    assert override_rank(3, 3, 10, max_promote_rank=3) == (0, True, "applied")
+    assert override_rank(0, 1, 10, max_promote_rank=3) == (1, True, "applied")
+    assert override_rank(5, 2, 10, max_promote_rank=3) == (5, True, "applied")
+    # cap 0: the incumbent top-1 is never replaced
+    for g in range(10):
+        assert override_rank(g, 0, 10, max_promote_rank=0)[0] == g
+        assert override_rank(g, 5, 10, max_promote_rank=0) == (g, False, "promote_depth")
+
+
+def test_depth_cap_matches_list_operation_for_all_cases():
+    for m in (0, 1, 2, 3, 9, None):
+        for g in range(10):
+            for pick in range(10):
+                applied = m is None or pick <= m
+                exp = _ref_rank(g, pick if applied else None, 10)
+                assert override_rank(g, pick, 10, max_promote_rank=m) == (
+                    exp, applied, "applied" if applied else "promote_depth")
+
+
+def test_low_margin_only_vetoes_when_retriever_is_confident():
+    assert override_rank(0, 4, 10, low_margin_only=True, low_margin=False) == (0, False, "high_margin")
+    assert override_rank(0, 4, 10, low_margin_only=True, low_margin=True) == (1, True, "applied")
+    # flag off -> legacy, regardless of margin
+    assert override_rank(0, 4, 10, low_margin_only=False, low_margin=False) == (1, True, "applied")
+    # both guards: the depth veto is reported first
+    assert override_rank(0, 9, 10, max_promote_rank=3, low_margin_only=True, low_margin=False) == (
+        0, False, "promote_depth")
+
+
+def test_guard_edge_cases():
+    # no usable pick -> list unchanged, never "applied"
+    assert override_rank(3, None, 10) == (3, False, "no_pick")
+    assert override_rank(3, -1, 10) == (3, False, "no_pick")
+    # GT absent -> -1 whatever happens (scored 0; the pipeline still ran)
+    assert override_rank(-1, 2, 10)[0] == -1
+    assert override_rank(-1, 9, 10, max_promote_rank=3)[0] == -1
+    with pytest.raises(ValueError):
+        override_rank(0, 1, 10, max_promote_rank=-1)
+    # pick out of range is not a usable pick: list unchanged, never "applied"
+    assert override_rank(0, 10, 10) == (0, False, "no_pick")
+    assert override_allowed(10, pool_len=10) == (False, -1, "no_pick")

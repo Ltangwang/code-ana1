@@ -15,7 +15,7 @@ without a GPU.
 from __future__ import annotations
 
 import ast
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -222,3 +222,70 @@ def audit_source(src: str, filename: str = "<eval>", declared: Optional[List[str
 def audit_file(path, declared=None) -> List[str]:
     with open(path, "r", encoding="utf-8") as f:
         return audit_source(f.read(), str(path), declared)
+
+# ---------------------------------------------------------------------------
+# 3. GT-free override guard (the reranker may not rewrite the head of the list at will)
+# ---------------------------------------------------------------------------
+def override_allowed(
+    pick_idx: Optional[int],
+    *,
+    pool_len: Optional[int] = None,
+    max_promote_rank: Optional[int] = None,
+    low_margin_only: bool = False,
+    low_margin: bool = True,
+) -> Tuple[bool, int, str]:
+    """Decide whether an LLM pick may replace the incumbent top-1.  Returns ``(applied, pick_idx, reason)``.
+
+    A pick that is *vetoed* leaves the candidate order exactly as the retriever /
+    cross-encoder produced it.  The guard is deliberately weak: it can only say
+    "no".  It never chooses a candidate and never reads the ground truth; its
+    inputs are what a deployed system has at decision time:
+
+    * ``pick_idx``           the index the LLM picked in the current pool order;
+    * ``max_promote_rank``   depth cap ``m``: a pick from index ``> m`` is discarded
+                             (``m = 0`` -> the incumbent is never replaced);
+    * ``low_margin_only``    replace the incumbent only when the retriever itself is
+                             unsure (``low_margin`` = its top-1/top-K score margin is
+                             below the configured threshold);
+    * ``low_margin``         that margin flag, computed without GT.
+
+    Defaults reproduce the legacy behaviour (every valid pick is applied).
+    """
+    if pick_idx is None or int(pick_idx) < 0 or (pool_len is not None and int(pick_idx) >= int(pool_len)):
+        return False, -1, "no_pick"
+    if max_promote_rank is not None:
+        m = int(max_promote_rank)
+        if m < 0:
+            raise ValueError(f"max_promote_rank must be >= 0, got {m}")
+        if int(pick_idx) > m:
+            return False, int(pick_idx), "promote_depth"
+    if low_margin_only and not low_margin:
+        return False, int(pick_idx), "high_margin"
+    return True, int(pick_idx), "applied"
+
+
+def override_rank(
+    gt_rank_in_pool: int,
+    pick_idx: Optional[int],
+    pool_len: int,
+    *,
+    max_promote_rank: Optional[int] = None,
+    low_margin_only: bool = False,
+    low_margin: bool = True,
+) -> Tuple[int, bool, str]:
+    """``gt_rank_after_pick`` behind the GT-free guard.
+
+    Returns ``(rank_after, applied, reason)``.  The guard decision is made
+    from ``pick_idx`` alone (see ``override_allowed``); the ground truth is read
+    only afterwards, to score the list the pipeline actually returns.  When the
+    pick is vetoed the list is unchanged and so is the GT position.
+    """
+    applied, pick, reason = override_allowed(
+        pick_idx,
+        pool_len=pool_len,
+        max_promote_rank=max_promote_rank,
+        low_margin_only=low_margin_only,
+        low_margin=low_margin,
+    )
+    rank = gt_rank_after_pick(gt_rank_in_pool, pick if applied else None, pool_len)
+    return rank, applied, reason
