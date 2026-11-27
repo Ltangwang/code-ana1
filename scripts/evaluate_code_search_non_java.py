@@ -45,6 +45,7 @@ from scripts.csn_eval_integrity import (
     check_pool_k,
     final_rank_for_metrics,
     gt_rank_after_pick,
+    gt_rank_under_score_sort,
     override_rank,
     retrieval_only_reason,
 )
@@ -1095,7 +1096,8 @@ async def analyze_query(
                 else:
                     op = extract_json_from_text(ollama_text)
                     if pl.get("edge_score_mode", False):
-                        # Top-1 = highest score, ties broken by retrieval order.  Whether the margin
+                        # Listwise rerank: the shortlist is sorted by score, ties keeping the
+                        # retrieval order.  Whether the margin
                         # is wide enough to stay local is decided in code from the logged scores,
                         # never by the model, so the threshold is tunable without another run.
                         _scores = _valid_scores(op, len(pool))
@@ -1124,9 +1126,15 @@ async def analyze_query(
                             f"  analyze_query {idx}: Ollama needs_escalation=true，触发云端重排"
                         )
                     elif best_o is not None:
-                        ollama_rank, ollama_override_applied, ollama_override_veto_reason = override_rank(
-                            ce_rank, best_o, len(pool), **_edge_override_policy
-                        )
+                        if _score_mode:
+                            # listwise rerank: every candidate moves to its score-sorted position
+                            ollama_rank = gt_rank_under_score_sort(ollama_scores, ce_rank, len(pool))
+                            ollama_override_applied = best_o != 0
+                            ollama_override_veto_reason = "score_sort"
+                        else:
+                            ollama_rank, ollama_override_applied, ollama_override_veto_reason = override_rank(
+                                ce_rank, best_o, len(pool), **_edge_override_policy
+                            )
                         ollama_parsed = True
                         ollama_pick_idx = best_o
                         ollama_ok = True
@@ -1579,6 +1587,15 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
         force_cloud = bool(getattr(args, "force_cloud", False))
         if bi_ollama_only and force_cloud:
             print("Note: --force-cloud is ignored under --bi-ollama-only.")
+        if bool(getattr(args, "edge_score_mode", False)) and (
+            getattr(args, "override_max_promote_rank", None) is not None
+            or bool(getattr(args, "edge_override_low_margin_only", False))
+            or bool(getattr(args, "cloud_override_low_margin_only", False))
+        ):
+            raise SystemExit(
+                "--edge-score-mode reranks the whole shortlist by score; the pick-depth guard "
+                "(--override-max-promote-rank, --*-override-low-margin-only) applies to pick mode only"
+            )
         _stay_margin_arg = getattr(args, "edge_stay_margin", None)
         if _stay_margin_arg is not None:
             if not bool(getattr(args, "edge_score_mode", False)):
@@ -2166,8 +2183,8 @@ def main():
         "--edge-score-mode",
         action="store_true",
         dest="edge_score_mode",
-        help="Edge SLM scores every candidate 1-10 instead of picking one index; top-1 = highest "
-        "score (ties by retrieval order); scores and the top-1/top-2 margin are logged per query",
+        help="Edge SLM scores every candidate 1-10 and the shortlist is reranked by score, highest "
+        "first (ties keep the retrieval order); scores and the top-1/top-2 margin are logged per query",
     )
     parser.add_argument(
         "--edge-stay-margin",

@@ -46,6 +46,20 @@ def gt_rank_after_pick(gt_rank_in_pool: int, best_idx: Optional[int], pool_len: 
     return int(gt_rank_in_pool)
 
 
+def gt_rank_under_score_sort(scores, gt_rank_in_pool, pool_len):
+    """GT rank (0-based) in the listwise rerank the edge returns in score mode.
+
+    The shortlist is sorted by score, highest first, ties keeping the retrieval
+    order.  ``gt_rank_in_pool`` is the GT's position in the shortlist (-1 if absent).
+    """
+    if scores is None or len(scores) != int(pool_len):
+        raise ValueError("scores must cover the whole shortlist")
+    if gt_rank_in_pool is None or not (0 <= int(gt_rank_in_pool) < int(pool_len)):
+        return -1
+    order = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
+    return order.index(int(gt_rank_in_pool))
+
+
 def final_rank_for_metrics(r: Dict[str, Any], *, skip_cloud: bool, bi_ce_only: bool = False) -> int:
     """GT rank in the list the pipeline actually returns (0-based, ``-1`` = not returned).
 

@@ -704,3 +704,35 @@ def test_edge_stay_rule_off_keeps_the_legacy_routing(load_eval):
     orch = FakeOrchestrator(_urls(gt_pos=0), _pick(0), _pick(0))
     r = _run(mod, orch, _pl(mod, score_margin_threshold=10.0))
     assert orch.cloud.calls == 1
+# ---------------------------------------------------------------------------
+# 4. score mode is a listwise rerank: the list is sorted by score
+# ---------------------------------------------------------------------------
+def test_gt_rank_under_score_sort_moves_every_candidate():
+    s = [2, 10, 8, 2, 2, 2, 2, 2, 2, 2]
+    assert ig.gt_rank_under_score_sort(s, 1, 10) == 0, "the 10 comes first"
+    assert ig.gt_rank_under_score_sort(s, 2, 10) == 1, "the 8 comes second"
+    assert ig.gt_rank_under_score_sort(s, 0, 10) == 2, "a 2 that was retrieval top-1 drops behind both"
+    assert ig.gt_rank_under_score_sort(s, 9, 10) == 9
+    assert ig.gt_rank_under_score_sort(s, -1, 10) == -1, "GT outside the shortlist stays absent"
+    # ties keep the retrieval order
+    assert [ig.gt_rank_under_score_sort([5] * 10, i, 10) for i in range(10)] == list(range(10))
+    assert ig.gt_rank_under_score_sort([8, 8, 2, 8], 3, 4) == 2
+    with pytest.raises(ValueError):
+        ig.gt_rank_under_score_sort([8, 8], 0, 10)
+
+
+def test_score_mode_returns_the_score_sorted_list(load_eval):
+    mod = load_eval("evaluate_code_search_non_java.py")
+    scores = _SCORE(2, 10, 8, 2, 2, 2, 2, 2, 2, 2)
+    # GT at retrieval rank 0 (score 2): two candidates now rank above it
+    r = _run(mod, FakeOrchestrator(_urls(gt_pos=0), scores, _pick(0)), _pl(mod, edge_score_mode=True))
+    assert r["ollama_rank"] == 2 and _final(ig, r) == 2
+    # GT at retrieval rank 2 (score 8): one candidate ranks above it
+    r = _run(mod, FakeOrchestrator(_urls(gt_pos=2), scores, _pick(0)), _pl(mod, edge_score_mode=True))
+    assert r["ollama_rank"] == 1 and _final(ig, r) == 1
+    # GT at retrieval rank 1 (score 10): top of the list
+    r = _run(mod, FakeOrchestrator(_urls(gt_pos=1), scores, _pick(0)), _pl(mod, edge_score_mode=True))
+    assert r["ollama_rank"] == 0 and _final(ig, r) == 0
+    # GT absent from the shortlist
+    r = _run(mod, FakeOrchestrator(_urls(gt_pos=None), scores, _pick(0)), _pl(mod, edge_score_mode=True))
+    assert r["ollama_rank"] == -1 and _final(ig, r) == -1
