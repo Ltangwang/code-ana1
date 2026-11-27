@@ -618,3 +618,89 @@ def test_guard_edge_cases():
     # pick out of range is not a usable pick: list unchanged, never "applied"
     assert override_rank(0, 10, 10) == (0, False, "no_pick")
     assert override_allowed(10, pool_len=10) == (False, -1, "no_pick")
+# ---------------------------------------------------------------------------
+# 3. edge-first routing on top of --edge-score-mode (non-Java variant only)
+# ---------------------------------------------------------------------------
+_SCORE = lambda *s: '{"scores": [%s]}' % ", ".join(str(x) for x in s)
+
+
+def test_edge_stay_rule_skips_cloud_when_confident(load_eval):
+    mod = load_eval("evaluate_code_search_non_java.py")
+    base = {"edge_score_mode": True, "edge_stay_margin": 1}
+
+    # GT at 3, edge gives candidate 3 a 10 and everything else a 2 -> confident, cloud never called
+    orch = FakeOrchestrator(_urls(gt_pos=3), _SCORE(2, 2, 2, 10, 2, 2, 2, 2, 2, 2), _pick(0))
+    r = _run(mod, orch, _pl(mod, **base))
+    assert orch.cloud.calls == 0, "a confident edge must not call the cloud"
+    assert r["edge_confident"] is True and r["cloud_parsed"] is False
+    assert r["cloud_fallback_reason"] == "edge_confident_stay_local"
+    assert r["ollama_pick_idx"] == 3 and _final(ig, r) == 0
+
+    # same scores but the GT sits at 0: the routing decision must not change
+    orch = FakeOrchestrator(_urls(gt_pos=0), _SCORE(2, 2, 2, 10, 2, 2, 2, 2, 2, 2), _pick(0))
+    r = _run(mod, orch, _pl(mod, **base))
+    assert orch.cloud.calls == 0 and r["edge_confident"] is True
+    assert _final(ig, r) == 1, "the wrong confident pick pushes the GT from 0 to 1"
+
+    # GT absent from the shortlist: still decided from the scores only
+    orch = FakeOrchestrator(_urls(gt_pos=None), _SCORE(10, 2, 2, 2, 2, 2, 2, 2, 2, 2), _pick(0))
+    r = _run(mod, orch, _pl(mod, **base))
+    assert orch.cloud.calls == 0 and r["edge_confident"] is True and _final(ig, r) == -1
+
+
+def test_edge_stay_rule_asks_cloud_when_not_confident(load_eval):
+    mod = load_eval("evaluate_code_search_non_java.py")
+    base = {"edge_score_mode": True, "edge_stay_margin": 1}
+    urls = _urls(gt_pos=5)
+
+    # top-1 and top-2 tied (margin 0): not confident -> cloud decides
+    orch = FakeOrchestrator(urls, _SCORE(8, 8, 2, 2, 2, 2, 2, 2, 2, 2), _pick(5))
+    r = _run(mod, orch, _pl(mod, **base))
+    assert orch.cloud.calls == 1 and r["edge_confident"] is False
+    assert r["cloud_parsed"] is True and _final(ig, r) == 0, "the cloud pick (5 = GT) is the final top-1"
+
+    # margin below the threshold (10 vs 8 = 2 with a threshold of 3): still not confident,
+    # and the cloud right pick (5 = GT) is final although the edge was confident about another one
+    orch = FakeOrchestrator(urls, _SCORE(10, 8, 2, 2, 2, 2, 2, 2, 2, 2), _pick(5))
+    r = _run(mod, orch, _pl(mod, **dict(base, edge_stay_margin=3)))
+    assert orch.cloud.calls == 1 and r["edge_confident"] is False
+    assert r["cloud_pick_idx"] == 5 and _final(ig, r) == 0
+
+    # unusable scores: the cloud is asked, the decision is recorded as not confident
+    orch = FakeOrchestrator(urls, '{"scores": [9, 9]}', _pick(5))
+    r = _run(mod, orch, _pl(mod, **base))
+    assert orch.cloud.calls == 1 and r["edge_confident"] is False and _final(ig, r) == 0
+
+
+def test_edge_stay_require_agree_sends_overrides_to_cloud(load_eval):
+    mod = load_eval("evaluate_code_search_non_java.py")
+    base = {"edge_score_mode": True, "edge_stay_margin": 1, "edge_stay_require_agree": True}
+
+    # the edge's top-1 is the retriever's top-1: stays local
+    orch = FakeOrchestrator(_urls(gt_pos=2), _SCORE(10, 2, 2, 2, 2, 2, 2, 2, 2, 2), _pick(2))
+    r = _run(mod, orch, _pl(mod, **base))
+    assert orch.cloud.calls == 0 and r["edge_confident"] is True
+
+    # the edge confidently overrules the retriever (picks candidate 2 from rank 2): goes to the cloud,
+    # and the cloud's pick is final even though the edge was confident about a different candidate
+    orch = FakeOrchestrator(_urls(gt_pos=2), _SCORE(2, 2, 10, 2, 2, 2, 2, 2, 2, 2), _pick(0))
+    r = _run(mod, orch, _pl(mod, **base))
+    assert orch.cloud.calls == 1 and r["edge_confident"] is False
+    assert r["cloud_pick_idx"] == 0 and _final(ig, r) == 2, "the wrong cloud pick leaves the GT at 2"
+
+    # without the agreement requirement the same confident override stays local
+    orch = FakeOrchestrator(_urls(gt_pos=2), _SCORE(2, 2, 10, 2, 2, 2, 2, 2, 2, 2), _pick(0))
+    r = _run(mod, orch, _pl(mod, edge_score_mode=True, edge_stay_margin=1))
+    assert orch.cloud.calls == 0 and r["edge_confident"] is True and _final(ig, r) == 0
+
+
+def test_edge_stay_rule_off_keeps_the_legacy_routing(load_eval):
+    mod = load_eval("evaluate_code_search_non_java.py")
+    # legacy (rule off): a usable pick keeps the query local and the decision field is absent-but-None
+    orch = FakeOrchestrator(_urls(gt_pos=0), _pick(0), _pick(0))
+    r = _run(mod, orch, _pl(mod))
+    assert orch.cloud.calls == 0 and r["edge_confident"] is None
+    # legacy low-margin trigger still works when the rule is off
+    orch = FakeOrchestrator(_urls(gt_pos=0), _pick(0), _pick(0))
+    r = _run(mod, orch, _pl(mod, score_margin_threshold=10.0))
+    assert orch.cloud.calls == 1

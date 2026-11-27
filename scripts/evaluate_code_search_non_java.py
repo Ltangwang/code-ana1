@@ -1067,6 +1067,9 @@ async def analyze_query(
         ollama_scores: Optional[List[int]] = None
         score_margin: Optional[int] = None
         pre_cloud_trigger = "none"
+        # --edge-stay-margin only: True = the edge was confident and kept the query,
+        # False = not confident (or no usable scores) and the cloud was asked, None = rule off.
+        edge_confident: Optional[bool] = None
 
         if pl.get("skip_ollama"):
             pre_cloud_trigger = "skip_ollama_direct_cloud"
@@ -1150,6 +1153,7 @@ async def analyze_query(
                     "ollama_pick_idx": ollama_pick_idx,
                     "ollama_scores": ollama_scores,
                     "score_margin": score_margin,
+                "edge_confident": edge_confident,
                     "ollama_ok": ollama_ok,
                     "cloud_rank": -1,
                     "cloud_parsed": False,
@@ -1168,7 +1172,32 @@ async def analyze_query(
         cloud_fallback_reason = "none"
 
         force_cloud = bool(pl.get("force_cloud", False))
-        if low_margin_trigger and ollama_ok and not force_cloud:
+        # Edge-first rule (--edge-stay-margin).  The edge keeps the query when it is confident:
+        # its top-1 minus top-2 score margin is wide enough and, optionally, its top-1 is also
+        # the retriever's top-1.  Decided from the logged scores only; the ground truth is never
+        # read.  Every other query goes to the cloud, and the cloud call is physically skipped
+        # for the queries the edge keeps.  With the rule on, the legacy retriever-margin trigger
+        # is not used (one rule, stated in one place).
+        _stay_margin = pl.get("edge_stay_margin")
+        edge_stay = False
+        if _stay_margin is not None:
+            if ollama_ok:
+                _conf = bool(
+                    ollama_scores is not None
+                    and score_margin is not None
+                    and float(score_margin) >= float(_stay_margin)
+                )
+                if pl.get("edge_stay_require_agree"):
+                    _conf = _conf and ollama_pick_idx == 0
+                edge_confident = _conf
+                edge_stay = _conf and not force_cloud
+                if not edge_stay:
+                    pre_cloud_trigger = "force_cloud_always" if force_cloud else "edge_not_confident"
+            else:
+                edge_confident = False
+        if edge_stay:
+            cloud_fallback_reason = "edge_confident_stay_local"
+        elif _stay_margin is None and low_margin_trigger and ollama_ok and not force_cloud:
             # low score margin -> cloud even if Ollama ok
             pre_cloud_trigger = "low_score_margin"
             cloud_fallback_reason = "low_score_margin"
@@ -1237,7 +1266,7 @@ async def analyze_query(
                 except Exception as e:
                     print(f"  analyze_query {idx} cloud error: {e}")
                     cloud_fallback_reason = "cloud_api_error_low_margin"
-        elif ollama_ok and not force_cloud:
+        elif _stay_margin is None and ollama_ok and not force_cloud:
             cloud_fallback_reason = "none"
         else:
             if force_cloud and ollama_ok:
@@ -1320,6 +1349,7 @@ async def analyze_query(
                 "ollama_pick_idx": ollama_pick_idx,
                 "ollama_scores": ollama_scores,
                 "score_margin": score_margin,
+                "edge_confident": edge_confident,
                 "ollama_ok": ollama_ok,
                 "cloud_rank": cloud_rank,
                 "cloud_parsed": cloud_parsed,
@@ -1549,6 +1579,23 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
         force_cloud = bool(getattr(args, "force_cloud", False))
         if bi_ollama_only and force_cloud:
             print("Note: --force-cloud is ignored under --bi-ollama-only.")
+        _stay_margin_arg = getattr(args, "edge_stay_margin", None)
+        if _stay_margin_arg is not None:
+            if not bool(getattr(args, "edge_score_mode", False)):
+                raise SystemExit(
+                    "--edge-stay-margin needs --edge-score-mode (the edge must score every candidate)"
+                )
+            if force_cloud and not bi_ollama_only:
+                raise SystemExit(
+                    "--edge-stay-margin and --force-cloud contradict each other: the former skips the "
+                    "cloud call for the queries the edge keeps, the latter forces it"
+                )
+            if getattr(args, "edge_stay_require_agree", False):
+                _stay_note = "; --edge-stay-margin %g + top-1 must agree with the retriever" % float(
+                    _stay_margin_arg
+                )
+            else:
+                _stay_note = "; --edge-stay-margin %g" % float(_stay_margin_arg)
         profile = LANGUAGE_PROFILES[lang]
         pl: Dict[str, Any] = {
             "retrieve_k": retrieve_k,
@@ -1572,6 +1619,8 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             "bi_ollama_only": bi_ollama_only,
             "skip_ollama": skip_ollama,
             "edge_score_mode": bool(getattr(args, "edge_score_mode", False)),
+            "edge_stay_margin": getattr(args, "edge_stay_margin", None),
+            "edge_stay_require_agree": bool(getattr(args, "edge_stay_require_agree", False)),
             "no_bi_encoder": no_bi_encoder,
             "score_margin_threshold": score_margin_threshold,
             "oracle_routing": oracle_routing,
@@ -1601,6 +1650,8 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
                 cloud_note = "; --skip-ollama (direct cloud)"
             elif force_cloud:
                 cloud_note = "; --force-cloud"
+            elif _stay_margin_arg is not None:
+                cloud_note = _stay_note
             else:
                 cloud_note = "; cloud on failure or needs_escalation"
             if getattr(args, "no_cloud_rescue", False) or not oracle_routing:
@@ -1940,6 +1991,8 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             "bi_ollama_only": bi_ollama_only,
             "skip_ollama": skip_ollama,
             "edge_score_mode": bool(getattr(args, "edge_score_mode", False)),
+            "edge_stay_margin": getattr(args, "edge_stay_margin", None),
+            "edge_stay_require_agree": bool(getattr(args, "edge_stay_require_agree", False)),
             "no_bi_encoder": no_bi_encoder,
             "edge_success_at_k": edge_success_at_k,
             "edge_mrr": edge_mrr,
@@ -2115,6 +2168,21 @@ def main():
         dest="edge_score_mode",
         help="Edge SLM scores every candidate 1-10 instead of picking one index; top-1 = highest "
         "score (ties by retrieval order); scores and the top-1/top-2 margin are logged per query",
+    )
+    parser.add_argument(
+        "--edge-stay-margin",
+        type=float,
+        default=None,
+        dest="edge_stay_margin",
+        help="Edge-first routing on top of --edge-score-mode: the edge keeps the query (no cloud "
+        "call) when its top-1 minus top-2 score margin is at least this value; every other query "
+        "goes to the cloud. Default: off (legacy routing)",
+    )
+    parser.add_argument(
+        "--edge-stay-require-agree",
+        action="store_true",
+        dest="edge_stay_require_agree",
+        help="With --edge-stay-margin: also require the edge top-1 to be the retriever top-1",
     )
     parser.add_argument(
         "--checkpoint-secs",
