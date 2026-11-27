@@ -1848,6 +1848,13 @@ def main():
         help="GT-free override guard: same rule for the cloud pick.",
     )
     parser.add_argument(
+        "--ollama-model",
+        type=str,
+        default=None,
+        help="Edge SLM name in Ollama (default: config ollama.model_name). "
+             "settings.yaml is not modified; the name is recorded in the launch command.",
+    )
+    parser.add_argument(
         "--oracle-routing",
         action="store_true",
         help="Allow GT-miss cloud rescue (oracle upper bound; off for main runs)",
@@ -1855,6 +1862,10 @@ def main():
     args = parser.parse_args()
 
     config = _load_config_with_env("config/settings.yaml")
+    _edge_model = getattr(args, "ollama_model", None)
+    if _edge_model:
+        # Edge SLM named on the command line; config/settings.yaml is left untouched.
+        config.setdefault("ollama", {})["model_name"] = str(_edge_model)
     asyncio.run(run_evaluation(args, config))
 
 if __name__ == "__main__":
