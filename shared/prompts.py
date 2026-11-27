@@ -258,6 +258,11 @@ COST_ESTIMATES = {
         "input_per_1k": 0.001,
         "output_per_1k": 0.003
     },
+    # qwen3-coder-flash: list price 1 CNY / 4 CNY per 1M tokens (input <= 32k), converted at 7.1 CNY/USD
+    "qwen3-coder-flash": {
+        "input_per_1k": 0.000141,
+        "output_per_1k": 0.000563
+    },
     "qwen-plus": {
         "input_per_1k": 0.0004,
         "output_per_1k": 0.0012
