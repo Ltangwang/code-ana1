@@ -136,6 +136,68 @@ def _build_ollama_rerank_prompt(
     return "\n".join(lines)
 
 
+SCORE_OLLAMA_SYSTEM = """You are an expert Software Engineer scoring code search results.
+Given a natural-language query and N candidate code snippets, rate how well EACH candidate implements what the query asks.
+Score every candidate on its own merits against the query; do not rank candidates against each other.
+The candidates are listed in retrieval order, which is NOT a hint of correctness: the first one is often wrong."""
+
+
+def _build_ollama_score_prompt(
+    query: str, candidates: List[Dict[str, Any]], profile: CodeSearchLangProfile
+) -> str:
+    """Listwise 1-10 scoring prompt (--edge-score-mode).  Same candidate block as the pick prompt."""
+    lines = [
+        "## Dataset context",
+        profile.ollama_dataset_context,
+        "",
+        "## Natural language query",
+        f'"{query}"',
+        "",
+        "## Candidates (indices 0..n-1 are fixed; scores must refer to these indices)",
+    ]
+    for i, cand in enumerate(candidates):
+        code = cand.get("code", "") or ""
+        lines.append(f"### Index {i}\n```{profile.code_fence}\n{code}\n```\n")
+    n = len(candidates)
+    lines.append(
+        "## Scoring scale (integer 1-10)\n"
+        "10 = implements exactly what the query describes (same responsibility, inputs and return)\n"
+        " 8 = implements it with minor differences that do not change the behaviour\n"
+        " 6 = related to the query, but does not carry out the described responsibility\n"
+        " 4 = only the general topic or API area matches\n"
+        " 2 = unrelated\n"
+        "Use an odd number when a candidate falls between two of these descriptions.\n\n"
+        "## Rules\n"
+        "- Give the same score to candidates that are equally good; do not break ties artificially.\n"
+        "- Do not spread the scores apart just to make them look different. "
+        "If you cannot tell two candidates apart, give them the same score.\n"
+        "- If no candidate is a good match, give low scores to all of them.\n\n"
+        "## How your scores are used\n"
+        "- If one candidate scores clearly higher than every other one, it is returned as the answer.\n"
+        "- If the top scores are close, the query is sent to a stronger cloud model instead.\n\n"
+        "## Output\n"
+        "A single JSON object and no other text:\n"
+        '{"scores": [<int>, ..., <int>]}\n'
+        f"The list must contain exactly {n} integers, in index order (candidate 0 first)."
+    )
+    return "\n".join(lines)
+
+
+def _valid_scores(parsed: dict, pool_len: int) -> Optional[List[int]]:
+    """pool_len integers in 1..10 from {"scores": [...]}; anything else is None."""
+    v = parsed.get("scores")
+    if not isinstance(v, list) or len(v) != pool_len:
+        return None
+    out: List[int] = []
+    for x in v:
+        if isinstance(x, float) and x.is_integer():
+            x = int(x)
+        if isinstance(x, bool) or not isinstance(x, int) or not (1 <= x <= 10):
+            return None
+        out.append(x)
+    return out
+
+
 def _ground_truth_index(candidates: List[Dict[str, Any]], ground_truth_url: str) -> int:
     for i, c in enumerate(candidates):
         if c.get("url") == ground_truth_url:
@@ -1001,6 +1063,9 @@ async def analyze_query(
         ollama_ok = False
         # Index the edge SLM picked (None = no usable index).  Logged for auditing.
         ollama_pick_idx: Optional[int] = None
+        # --edge-score-mode only: per-candidate scores and (top-1 minus top-2) margin.
+        ollama_scores: Optional[List[int]] = None
+        score_margin: Optional[int] = None
         pre_cloud_trigger = "none"
 
         if pl.get("skip_ollama"):
@@ -1011,9 +1076,12 @@ async def analyze_query(
                 raise RuntimeError("local_inference is not initialized")
             try:
                 _to = time.perf_counter()
+                _score_mode = bool(pl.get("edge_score_mode", False))
                 ollama_text = await li.generate_text(
-                    _build_ollama_rerank_prompt(nl_query, pool, profile),
-                    system=profile.ollama_system,
+                    _build_ollama_score_prompt(nl_query, pool, profile)
+                    if _score_mode
+                    else _build_ollama_rerank_prompt(nl_query, pool, profile),
+                    system=SCORE_OLLAMA_SYSTEM if _score_mode else profile.ollama_system,
                     max_tokens=ollama_deep_max_tokens,
                     timeout_sec=ollama_deep_timeout,
                 )
@@ -1023,8 +1091,22 @@ async def analyze_query(
                     pre_cloud_trigger = "ollama_empty_response"
                 else:
                     op = extract_json_from_text(ollama_text)
-                    wants_escalation = _ollama_requests_escalation(op)
-                    best_o = _valid_best_candidate_index(op, len(pool))
+                    if pl.get("edge_score_mode", False):
+                        # Top-1 = highest score, ties broken by retrieval order.  Whether the margin
+                        # is wide enough to stay local is decided in code from the logged scores,
+                        # never by the model, so the threshold is tunable without another run.
+                        _scores = _valid_scores(op, len(pool))
+                        wants_escalation = False
+                        if _scores is not None:
+                            _order = sorted(range(len(_scores)), key=lambda i: (-_scores[i], i))
+                            best_o = _order[0]
+                            ollama_scores = _scores
+                            score_margin = _scores[_order[0]] - _scores[_order[1]] if len(_order) > 1 else 0
+                        else:
+                            best_o = None
+                    else:
+                        wants_escalation = _ollama_requests_escalation(op)
+                        best_o = _valid_best_candidate_index(op, len(pool))
                     if wants_escalation:
                         pre_cloud_trigger = "ollama_needs_escalation"
                         if best_o is not None:
@@ -1066,6 +1148,8 @@ async def analyze_query(
                     "ollama_rank": ollama_rank,
                     "ollama_parsed": ollama_parsed,
                     "ollama_pick_idx": ollama_pick_idx,
+                    "ollama_scores": ollama_scores,
+                    "score_margin": score_margin,
                     "ollama_ok": ollama_ok,
                     "cloud_rank": -1,
                     "cloud_parsed": False,
@@ -1234,6 +1318,8 @@ async def analyze_query(
                 "ollama_rank": ollama_rank,
                 "ollama_parsed": ollama_parsed,
                 "ollama_pick_idx": ollama_pick_idx,
+                "ollama_scores": ollama_scores,
+                "score_margin": score_margin,
                 "ollama_ok": ollama_ok,
                 "cloud_rank": cloud_rank,
                 "cloud_parsed": cloud_parsed,
@@ -1485,6 +1571,7 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             "bi_ce_only": bi_ce_only,
             "bi_ollama_only": bi_ollama_only,
             "skip_ollama": skip_ollama,
+            "edge_score_mode": bool(getattr(args, "edge_score_mode", False)),
             "no_bi_encoder": no_bi_encoder,
             "score_margin_threshold": score_margin_threshold,
             "oracle_routing": oracle_routing,
@@ -1817,6 +1904,7 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             "bi_ce_only": bi_ce_only,
             "bi_ollama_only": bi_ollama_only,
             "skip_ollama": skip_ollama,
+            "edge_score_mode": bool(getattr(args, "edge_score_mode", False)),
             "no_bi_encoder": no_bi_encoder,
             "edge_success_at_k": edge_success_at_k,
             "edge_mrr": edge_mrr,
@@ -1985,6 +2073,13 @@ def main():
         type=str,
         default=None,
         help="Override Cross-Encoder model name from config",
+    )
+    parser.add_argument(
+        "--edge-score-mode",
+        action="store_true",
+        dest="edge_score_mode",
+        help="Edge SLM scores every candidate 1-10 instead of picking one index; top-1 = highest "
+        "score (ties by retrieval order); scores and the top-1/top-2 margin are logged per query",
     )
     parser.add_argument("--encode-len", type=int, default=512, help="Code embedding max length")
     parser.add_argument("--query-max-len", type=int, default=512, help="Query encoding max length")
