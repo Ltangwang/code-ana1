@@ -72,6 +72,14 @@ Set needs_escalation to true ONLY if you cannot decide between any candidates at
 
 
 LANGUAGE_PROFILES: dict[str, CodeSearchLangProfile] = {
+    "java": _p(
+        "java",
+        "java",
+        "Java",
+        "the Javadoc comment (or first sentence of the leading documentation comment) for the method",
+        "Java",
+        "method",
+    ),
     "go": _p(
         "go",
         "go",

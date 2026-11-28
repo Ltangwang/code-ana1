@@ -457,6 +457,25 @@ def load_unixcoder_base(
                 "Warning: no Python-specific UniXcoder directory found (set code_search.unixcoder_model_path_python "
                 "or CODE_SEARCH_UNIXCODER_PYTHON_PATH); falling back to HuggingFace base."
             )
+    elif lang == "java":
+        cs = config.get("code_search") or {}
+        java_path = (cs.get("unixcoder_model_path") or "").strip()
+        env_path = os.environ.get("CODE_SEARCH_UNIXCODER_JAVA_PATH", "").strip()
+        chosen: Optional[str] = None
+        for raw in (java_path, env_path, (uc.get("model_path") or "").strip()):
+            if not raw:
+                continue
+            p = Path(raw).expanduser()
+            if p.is_dir():
+                chosen = str(p.resolve())
+                break
+        if chosen:
+            model_name = chosen
+        else:
+            print(
+                "Warning: no Java-specific UniXcoder directory found (set code_search.unixcoder_model_path "
+                "or CODE_SEARCH_UNIXCODER_JAVA_PATH); falling back to HF base."
+            )
     elif lang == "go":
         cs = config.get("code_search") or {}
         go_path = (cs.get("unixcoder_model_path_go") or "").strip()
