@@ -1059,6 +1059,42 @@ async def analyze_query(
                 }
             )
 
+        # Retrieval-confidence short-circuit (--retriever-margin-stay): a retriever whose
+        # top-1 clearly dominates the shortlist is trusted outright; neither the edge SLM
+        # nor the cloud is invoked.  Decided from the retriever similarity scores only,
+        # never from the ground truth.  Not an oracle: GT-present and GT-absent queries
+        # with the same margin take the same path.
+        _rm_stay = pl.get("retriever_margin_stay")
+        if (
+            _rm_stay is not None
+            and not (pl.get("bi_ce_only") or pl.get("bi_ollama_only"))
+            and not pl.get("oracle_routing", False)
+            and bi_score_margin >= float(_rm_stay)
+        ):
+            return _fin(
+                {
+                    "query_idx": idx,
+                    "edge_hit": edge_hit,
+                    "edge_rank": edge_rank,
+                    "ce_rank": ce_rank,
+                    "ollama_rank": -1,
+                    "ollama_parsed": False,
+                    "ollama_pick_idx": None,
+                    "ollama_scores": None,
+                    "score_margin": None,
+                    "edge_confident": None,
+                    "retriever_confident": True,
+                    "ollama_ok": False,
+                    "cloud_rank": -1,
+                    "cloud_parsed": False,
+                    "cloud_pick_idx": None,
+                    "cloud_fallback_reason": "retriever_confident_stay",
+                    "bi_top1_score": bi_top1_score,
+                    "bi_topk_score": bi_topk_score,
+                    "bi_score_margin": bi_score_margin,
+                }
+            )
+
         ollama_rank = -1
         ollama_parsed = False
         ollama_ok = False
@@ -1178,6 +1214,8 @@ async def analyze_query(
         # Index the cloud LLM picked (None = not invoked or no usable index).
         cloud_pick_idx: Optional[int] = None
         cloud_fallback_reason = "none"
+        _cloud_score_mode = bool(pl.get("cloud_score_mode", False))
+        cloud_scores: Optional[List[int]] = None
 
         force_cloud = bool(pl.get("force_cloud", False))
         # Edge-first rule (--edge-stay-margin).  The edge keeps the query when it is confident:
@@ -1210,7 +1248,11 @@ async def analyze_query(
             pre_cloud_trigger = "low_score_margin"
             cloud_fallback_reason = "low_score_margin"
             cloud_client = orchestrator.cloud_factory.get_client()
-            cloud_prompt = _build_rerank_prompt(nl_query, pool, profile.code_fence)
+            cloud_prompt = (
+                _build_ollama_score_prompt(nl_query, pool, profile)
+                if _cloud_score_mode
+                else _build_rerank_prompt(nl_query, pool, profile.code_fence)
+            )
             arb = config.get("clone_detection", {}).get("cloud_arbitration", {})
             est_cloud_cost = float(arb.get("estimated_cost_usd", 0.002))
 
@@ -1224,14 +1266,26 @@ async def analyze_query(
                     _tc = time.perf_counter()
                     response = await cloud_client._call_api(
                         cloud_prompt,
-                        system_prompt=profile.rerank_system,
+                        system_prompt=(
+                            SCORE_OLLAMA_SYSTEM
+                            if _cloud_score_mode
+                            else profile.rerank_system
+                        ),
                         max_tokens=1024,
                         json_response_format=False,
                     )
                     lat["cloud_ms"] += (time.perf_counter() - _tc) * 1000.0
                     content = response.get("content", "")
                     parsed = extract_json_from_text(content)
-                    best_c = _valid_best_candidate_index(parsed, len(pool))
+                    if _cloud_score_mode:
+                        _cs = _valid_scores(parsed, len(pool))
+                        if _cs is None:
+                            best_c = None
+                        else:
+                            cloud_scores = _cs
+                            best_c = sorted(range(len(_cs)), key=lambda i: (-_cs[i], i))[0]
+                    else:
+                        best_c = _valid_best_candidate_index(parsed, len(pool))
                     if best_c is None:
                         print(
                         f"  analyze_query {idx}: cloud returned no usable index; keeping the current "
@@ -1251,9 +1305,14 @@ async def analyze_query(
                             details=f"query={idx}",
                         )
                     else:
-                        cloud_rank, cloud_override_applied, cloud_override_veto_reason = override_rank(
-                            ce_rank, best_c, len(pool), **_cloud_override_policy
-                        )
+                        if _cloud_score_mode:
+                            cloud_rank = gt_rank_under_score_sort(cloud_scores, ce_rank, len(pool))
+                            cloud_override_applied = best_c != 0
+                            cloud_override_veto_reason = "score_sort"
+                        else:
+                            cloud_rank, cloud_override_applied, cloud_override_veto_reason = override_rank(
+                                ce_rank, best_c, len(pool), **_cloud_override_policy
+                            )
                         cloud_parsed = True
                         cloud_pick_idx = best_c
                         cloud_fallback_reason = "cloud_success_low_margin"
@@ -1281,7 +1340,11 @@ async def analyze_query(
                 pre_cloud_trigger = "force_cloud_always"
             cloud_fallback_reason = pre_cloud_trigger
             cloud_client = orchestrator.cloud_factory.get_client()
-            cloud_prompt = _build_rerank_prompt(nl_query, pool, profile.code_fence)
+            cloud_prompt = (
+                _build_ollama_score_prompt(nl_query, pool, profile)
+                if _cloud_score_mode
+                else _build_rerank_prompt(nl_query, pool, profile.code_fence)
+            )
             arb = config.get("clone_detection", {}).get("cloud_arbitration", {})
             est_cloud_cost = float(arb.get("estimated_cost_usd", 0.002))
 
@@ -1295,14 +1358,26 @@ async def analyze_query(
                     _tc = time.perf_counter()
                     response = await cloud_client._call_api(
                         cloud_prompt,
-                        system_prompt=profile.rerank_system,
+                        system_prompt=(
+                            SCORE_OLLAMA_SYSTEM
+                            if _cloud_score_mode
+                            else profile.rerank_system
+                        ),
                         max_tokens=1024,
                         json_response_format=False,
                     )
                     lat["cloud_ms"] += (time.perf_counter() - _tc) * 1000.0
                     content = response.get("content", "")
                     parsed = extract_json_from_text(content)
-                    best_c = _valid_best_candidate_index(parsed, len(pool))
+                    if _cloud_score_mode:
+                        _cs = _valid_scores(parsed, len(pool))
+                        if _cs is None:
+                            best_c = None
+                        else:
+                            cloud_scores = _cs
+                            best_c = sorted(range(len(_cs)), key=lambda i: (-_cs[i], i))[0]
+                    else:
+                        best_c = _valid_best_candidate_index(parsed, len(pool))
                     if best_c is None:
                         print(
                         f"  analyze_query {idx}: cloud returned no usable index; keeping the current "
@@ -1322,9 +1397,14 @@ async def analyze_query(
                             details=f"query={idx}",
                         )
                     else:
-                        cloud_rank, cloud_override_applied, cloud_override_veto_reason = override_rank(
-                            ce_rank, best_c, len(pool), **_cloud_override_policy
-                        )
+                        if _cloud_score_mode:
+                            cloud_rank = gt_rank_under_score_sort(cloud_scores, ce_rank, len(pool))
+                            cloud_override_applied = best_c != 0
+                            cloud_override_veto_reason = "score_sort"
+                        else:
+                            cloud_rank, cloud_override_applied, cloud_override_veto_reason = override_rank(
+                                ce_rank, best_c, len(pool), **_cloud_override_policy
+                            )
                         cloud_parsed = True
                         cloud_pick_idx = best_c
                         cloud_fallback_reason = "cloud_success_after_fallback"
@@ -1362,6 +1442,7 @@ async def analyze_query(
                 "cloud_rank": cloud_rank,
                 "cloud_parsed": cloud_parsed,
                 "cloud_pick_idx": cloud_pick_idx,
+                "cloud_scores": cloud_scores,
                 "cloud_fallback_reason": cloud_fallback_reason,
                 "bi_top1_score": bi_top1_score,
                 "bi_topk_score": bi_topk_score,
@@ -1587,7 +1668,10 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
         force_cloud = bool(getattr(args, "force_cloud", False))
         if bi_ollama_only and force_cloud:
             print("Note: --force-cloud is ignored under --bi-ollama-only.")
-        if bool(getattr(args, "edge_score_mode", False)) and (
+        if (
+            bool(getattr(args, "edge_score_mode", False))
+            or bool(getattr(args, "cloud_score_mode", False))
+        ) and (
             getattr(args, "override_max_promote_rank", None) is not None
             or bool(getattr(args, "edge_override_low_margin_only", False))
             or bool(getattr(args, "cloud_override_low_margin_only", False))
@@ -1613,6 +1697,18 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
                 )
             else:
                 _stay_note = "; --edge-stay-margin %g" % float(_stay_margin_arg)
+        _rm_stay_arg = getattr(args, "retriever_margin_stay", None)
+        if _rm_stay_arg is not None:
+            if force_cloud:
+                raise SystemExit(
+                    "--retriever-margin-stay and --force-cloud contradict each other: the "
+                    "former skips the edge SLM and the cloud for confident retrievals"
+                )
+            if bi_ollama_only:
+                raise SystemExit(
+                    "--retriever-margin-stay is meaningless with --bi-ollama-only "
+                    "(edge-only ablation: the short-circuit would remove the edge)"
+                )
         profile = LANGUAGE_PROFILES[lang]
         pl: Dict[str, Any] = {
             "retrieve_k": retrieve_k,
@@ -1638,6 +1734,8 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             "edge_score_mode": bool(getattr(args, "edge_score_mode", False)),
             "edge_stay_margin": getattr(args, "edge_stay_margin", None),
             "edge_stay_require_agree": bool(getattr(args, "edge_stay_require_agree", False)),
+            "cloud_score_mode": bool(getattr(args, "cloud_score_mode", False)),
+            "retriever_margin_stay": getattr(args, "retriever_margin_stay", None),
             "no_bi_encoder": no_bi_encoder,
             "score_margin_threshold": score_margin_threshold,
             "oracle_routing": oracle_routing,
@@ -2010,6 +2108,8 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
             "edge_score_mode": bool(getattr(args, "edge_score_mode", False)),
             "edge_stay_margin": getattr(args, "edge_stay_margin", None),
             "edge_stay_require_agree": bool(getattr(args, "edge_stay_require_agree", False)),
+            "cloud_score_mode": bool(getattr(args, "cloud_score_mode", False)),
+            "retriever_margin_stay": getattr(args, "retriever_margin_stay", None),
             "no_bi_encoder": no_bi_encoder,
             "edge_success_at_k": edge_success_at_k,
             "edge_mrr": edge_mrr,
@@ -2200,6 +2300,23 @@ def main():
         action="store_true",
         dest="edge_stay_require_agree",
         help="With --edge-stay-margin: also require the edge top-1 to be the retriever top-1",
+    )
+    parser.add_argument(
+        "--cloud-score-mode",
+        action="store_true",
+        dest="cloud_score_mode",
+        help="The cloud LLM scores every candidate 1-10 and the shortlist is reranked by "
+        "cloud score, highest first (ties keep the retrieval order); the legacy pick-one "
+        "cloud prompt is replaced by the same listwise scoring prompt as --edge-score-mode",
+    )
+    parser.add_argument(
+        "--retriever-margin-stay",
+        type=float,
+        default=None,
+        dest="retriever_margin_stay",
+        help="Retrieval-confidence short-circuit: when the retriever top-1 minus top-K "
+        "similarity margin is at least this value, the query never reaches the edge SLM or "
+        "the cloud (the retrieval list is returned unchanged)",
     )
     parser.add_argument(
         "--checkpoint-secs",

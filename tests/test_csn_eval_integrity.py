@@ -128,14 +128,21 @@ def load_eval(tmp_path, monkeypatch):
 # fakes
 # ---------------------------------------------------------------------------
 class FakeRetriever:
-    def __init__(self, urls):
+    def __init__(self, urls, sims=None):
         self.urls = list(urls)
         self.calls = []
+        self._sims = list(sims) if sims is not None else None
 
     def search(self, orch, query, top_k=10, max_length=512):
         self.calls.append(top_k)
+
+        def _sim(i):
+            if self._sims is not None and i < len(self._sims):
+                return self._sims[i]
+            return 0.50
+
         return [
-            {"url": u, "code": f"def f{i}(...):\n    return {i}\n", "similarity": 0.50}
+            {"url": u, "code": f"def f{i}(...):\n    return {i}\n", "similarity": _sim(i)}
             for i, u in enumerate(self.urls[:top_k])
         ]
 
@@ -187,8 +194,8 @@ class FakeCloudFactory:
 
 
 class FakeOrchestrator:
-    def __init__(self, urls, slm_reply, cloud_reply):
-        self.csn_retriever = FakeRetriever(urls)
+    def __init__(self, urls, slm_reply, cloud_reply, sims=None):
+        self.csn_retriever = FakeRetriever(urls, sims)
         self.local_inference = FakeLocalInference(slm_reply)
         self._cloud = FakeCloudClient(cloud_reply)
         self.cloud_factory = FakeCloudFactory(self._cloud)
@@ -736,3 +743,52 @@ def test_score_mode_returns_the_score_sorted_list(load_eval):
     # GT absent from the shortlist
     r = _run(mod, FakeOrchestrator(_urls(gt_pos=None), scores, _pick(0)), _pl(mod, edge_score_mode=True))
     assert r["ollama_rank"] == -1 and _final(ig, r) == -1
+
+
+# ---------------------------------------------------------------------------
+# 5. cloud score mode (listwise cloud rerank) and retriever-margin short-circuit
+# ---------------------------------------------------------------------------
+def test_cloud_score_mode_reranks_by_score(load_eval):
+    mod = load_eval("evaluate_code_search_non_java.py")
+    base = {"edge_score_mode": True, "edge_stay_margin": 3, "cloud_score_mode": True}
+    urls = _urls(gt_pos=2)
+    # edge not confident (8 vs 8): goes to the cloud; the cloud score-sorted list has the
+    # GT (retrieval rank 2, cloud score 10) on top and the 8 second
+    orch = FakeOrchestrator(urls, _SCORE(8, 8, 2, 2, 2, 2, 2, 2, 2, 2), _SCORE(2, 8, 10, 2, 2, 2, 2, 2, 2, 2))
+    r = _run(mod, orch, _pl(mod, **base))
+    assert orch.cloud.calls == 1 and r["cloud_parsed"] is True
+    assert r["cloud_pick_idx"] == 2 and r["cloud_scores"] == [2, 8, 10, 2, 2, 2, 2, 2, 2, 2]
+    assert _final(ig, r) == 0
+    # the cloud scores demote the GT: two candidates (10, 8) now rank above it
+    orch = FakeOrchestrator(urls, _SCORE(8, 8, 2, 2, 2, 2, 2, 2, 2, 2), _SCORE(10, 8, 2, 2, 2, 2, 2, 2, 2, 2))
+    r = _run(mod, orch, _pl(mod, **base))
+    assert _final(ig, r) == 2
+    # unusable cloud scores: parsed False, the retriever order stands
+    orch = FakeOrchestrator(urls, _SCORE(8, 8, 2, 2, 2, 2, 2, 2, 2, 2), '{"scores": [9, 9]}')
+    r = _run(mod, orch, _pl(mod, **base))
+    assert orch.cloud.calls == 1 and r["cloud_parsed"] is False and _final(ig, r) == 2
+
+
+def test_retriever_margin_stay_short_circuits(load_eval):
+    mod = load_eval("evaluate_code_search_non_java.py")
+    base = {"edge_score_mode": True, "edge_stay_margin": 1, "retriever_margin_stay": 0.1}
+    sims = [0.6] + [0.3] * 9  # top-1 clearly dominates: margin 0.3
+    # GT at 0: kept at 0, neither the edge SLM nor the cloud is invoked
+    orch = FakeOrchestrator(_urls(gt_pos=0), _SCORE(2, 10, 2, 2, 2, 2, 2, 2, 2, 2), _pick(5), sims=sims)
+    r = _run(mod, orch, _pl(mod, **base))
+    assert orch.cloud.calls == 0 and orch.local_inference.calls == 0
+    assert r["cloud_fallback_reason"] == "retriever_confident_stay"
+    assert r.get("retriever_confident") is True and _final(ig, r) == 0
+    # GT deeper in the list: the path is identical (no GT read), list unchanged at 2
+    orch = FakeOrchestrator(_urls(gt_pos=2), _SCORE(2, 10, 2, 2, 2, 2, 2, 2, 2, 2), _pick(5), sims=sims)
+    r = _run(mod, orch, _pl(mod, **base))
+    assert orch.cloud.calls == 0 and orch.local_inference.calls == 0 and _final(ig, r) == 2
+    # GT absent: same path, no oracle
+    orch = FakeOrchestrator(_urls(gt_pos=None), _SCORE(2, 10, 2, 2, 2, 2, 2, 2, 2, 2), _pick(5), sims=sims)
+    r = _run(mod, orch, _pl(mod, **base))
+    assert _final(ig, r) == -1
+    # flat similarities (margin 0 < 0.1): the normal edge-first routing runs
+    orch = FakeOrchestrator(_urls(gt_pos=2), _SCORE(2, 2, 10, 2, 2, 2, 2, 2, 2, 2), _pick(2), sims=[0.5] * 10)
+    r = _run(mod, orch, _pl(mod, **base))
+    assert orch.local_inference.calls == 1 and _final(ig, r) == 0
+
