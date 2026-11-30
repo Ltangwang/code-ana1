@@ -56,5 +56,5 @@ class Orchestrator:
         logger.info("orchestrator_shutdown")
 
     async def get_budget_status(self):
-        """Current budget status (total used USD etc.)."""
+        """Current budget status (total used CNY etc.)."""
         return await self.budget_controller.get_status()

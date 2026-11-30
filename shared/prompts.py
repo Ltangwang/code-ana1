@@ -231,7 +231,7 @@ CONFIDENCE_GUIDELINES = {
 }
 
 
-# Cost estimation constants (approximate, in USD)
+# Cost estimation constants (approximate, in CNY; the provider bills in CNY)
 COST_ESTIMATES = {
     "gpt-4-turbo": {
         "input_per_1k": 0.01,
@@ -258,7 +258,7 @@ COST_ESTIMATES = {
         "input_per_1k": 0.001,
         "output_per_1k": 0.003
     },
-    # qwen3-coder-flash: list price 1 CNY / 4 CNY per 1M tokens (input <= 32k), converted at 7.1 CNY/USD
+    # qwen3-coder-flash: billed in CNY; rates below are CNY per 1k tokens (input <= 32k)
     "qwen3-coder-flash": {
         "input_per_1k": 0.000141,
         "output_per_1k": 0.000563
@@ -288,7 +288,7 @@ def estimate_cost(
     expected_response_tokens: int,
     model: str = "gpt-4-turbo"
 ) -> float:
-    """Estimate cost for a cloud API call."""
+    """Estimate cost (CNY) for a cloud API call."""
     if model not in COST_ESTIMATES:
         model = "gpt-4-turbo"  # Default to most expensive for safety
     

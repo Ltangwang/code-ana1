@@ -738,7 +738,7 @@ async def _no_edge_cloud_rescue(
     use_refine = bool(pl.get("cloud_rescue_refine", True))
 
     arb = config.get("clone_detection", {}).get("cloud_arbitration", {})
-    est_cloud_cost = float(arb.get("estimated_cost_usd", 0.002))
+    est_cloud_cost = float(arb.get("estimated_cost_cny", 0.002))
     rounds = 2 if use_refine else 1
     if not await orchestrator.budget_controller.can_afford(est_cloud_cost * rounds):
         return _attach_latency(
@@ -1273,7 +1273,7 @@ async def analyze_query(
                 else _build_rerank_prompt(nl_query, pool, profile.code_fence)
             )
             arb = config.get("clone_detection", {}).get("cloud_arbitration", {})
-            est_cloud_cost = float(arb.get("estimated_cost_usd", 0.002))
+            est_cloud_cost = float(arb.get("estimated_cost_cny", 0.002))
 
             if not await orchestrator.budget_controller.can_afford(est_cloud_cost):
                 print(
@@ -1365,7 +1365,7 @@ async def analyze_query(
                 else _build_rerank_prompt(nl_query, pool, profile.code_fence)
             )
             arb = config.get("clone_detection", {}).get("cloud_arbitration", {})
-            est_cloud_cost = float(arb.get("estimated_cost_usd", 0.002))
+            est_cloud_cost = float(arb.get("estimated_cost_cny", 0.002))
 
             if not await orchestrator.budget_controller.can_afford(est_cloud_cost):
                 print(
@@ -2150,8 +2150,8 @@ async def run_evaluation(args: argparse.Namespace, config: dict):
         # cloud cost estimate from budget_controller
         try:
             _bs = await orchestrator.get_budget_status()
-            metrics_out["cloud_estimated_cost_usd_total"] = round(_bs.used_budget, 6)
-            metrics_out["cloud_estimated_cost_usd_per_query"] = (
+            metrics_out["cloud_estimated_cost_cny_total"] = round(_bs.used_budget, 6)
+            metrics_out["cloud_estimated_cost_cny_per_query"] = (
                 round(_bs.used_budget / n, 6) if n else 0.0
             )
         except Exception:

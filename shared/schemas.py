@@ -150,7 +150,7 @@ class AnalysisResult(BaseModel):
 class BudgetStatus(BaseModel):
     """Tracks API budget usage."""
     
-    total_budget: float = Field(..., gt=0, description="Total budget in USD")
+    total_budget: float = Field(..., gt=0, description="Total budget in CNY")
     used_budget: float = Field(0.0, ge=0, description="Budget used so far")
     daily_budget: Optional[float] = Field(None, description="Daily budget limit")
     period_start: datetime = Field(default_factory=datetime.now)

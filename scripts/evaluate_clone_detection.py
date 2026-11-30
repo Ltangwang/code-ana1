@@ -596,7 +596,7 @@ async def analyze_pair(
             }
 
         arb = cd.get("cloud_arbitration") or {}
-        cost_per_round = float(arb.get("estimated_cost_usd", 0.002))
+        cost_per_round = float(arb.get("estimated_cost_cny", 0.002))
         two_pass = bool(arb.get("agentic_two_pass", False))
         rounds_cloud_cost = cost_per_round * (2 if two_pass else 1)
 

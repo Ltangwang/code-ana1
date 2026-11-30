@@ -18,7 +18,7 @@ class BudgetController:
         total_budget: float,
         daily_budget: Optional[float] = None
     ):
-        """total_budget USD; daily_budget optional."""
+        """total_budget CNY; daily_budget optional."""
         self.total_budget = total_budget
         self.daily_budget = daily_budget
 
