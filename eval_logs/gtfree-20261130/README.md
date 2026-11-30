@@ -12,7 +12,7 @@ models or the corpus.
 
 | item | value |
 |---|---|
-| repository commit | `288f58e` (tag `gtfree-eval-20261130`) |
+| repository state | tag `gtfree-eval-20261130`, which contains this directory |
 | retriever | fine-tuned UniXcoder, one checkpoint per language |
 | edge model | `qwen2.5-coder:7b` served locally |
 | cloud model | `qwen3-coder-flash` (DashScope, OpenAI-compatible API) |

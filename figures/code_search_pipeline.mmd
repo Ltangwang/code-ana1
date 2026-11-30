@@ -1,36 +1,20 @@
-%% CSN eval pipeline / evaluate_code_search*.py — open in mermaid.live or VS Code
+%% UON-Code: two-gate edge-cloud routing (open in mermaid.live or a VS Code Mermaid extension)
+%% Deployment path only. No query rewriting, no second retrieval: every stage permutes the same Top-10.
 
 flowchart TB
-  subgraph init ["Init"]
-    A["Load config settings.yaml"] --> B["Load UniXcoder\nlocal checkpoint or microsoft/unixcoder-base"]
-    B --> C["Build bi-encoder index from codebase.jsonl\nvector cache npz"]
-    C --> D["Load test.jsonl queries"]
-    D --> E{"Optional: Cross-Encoder\nOllama health_check"}
-  end
-
-  subgraph perq ["Per query"]
-    Q["query + GT url"] --> R["Bi-encoder: full-corpus sim rank\ntop retrieve_k"]
-    R --> H{"GT in top retrieve_k?"}
-    H -->|no| RF["Cloud: rewrite search phrase\n(JSON refined_search_query)"]
-    RF --> R50["Bi-encoder: query rewrite\nfull-corpus top cloud_rescue_k"]
-    R50 --> CR["Cloud: pick best_index in pool"]
-    CR --> MET
-    H -->|yes| CE["CE rerank\nor --no-ce skip"]
-    CE --> P["Take top llm_pool_k → pool"]
-    P --> O["Ollama JSON rerank\nbest_candidate_index + needs_escalation"]
-    O --> OK{"Ollama OK\nand no escalation?"}
-    OK -->|yes| DONE["ollama_ok"]
-    OK -->|no| BUD{"Budget OK?"}
-    BUD -->|no| BF["budget_after_ollama_fail"]
-    BUD -->|yes| CL["Cloud API rerank"]
-    CL --> PAR{"Valid index parse?"}
-    PAR -->|no| IP["cloud_invalid_parse"]
-    PAR -->|yes| CS["cloud_success_after_fallback"]
-  end
-
-  MET["Aggregate metrics"]
-  init --> perq
-  DONE --> MET
-  BF --> MET
-  IP --> MET
-  CS --> MET
+  Q["NL query q"] --> BE["UniXcoder bi-encoder (about 125M)\non-premise index\nfull-corpus MIPS"]
+  BE --> TOP["Top-10 shortlist R_K(q)"]
+  TOP --> G1{"Gate 1\ntop1 - top2 cosine margin >= tau (0.11)?"}
+  G1 -->|yes| OUT1["Return retrieval order\n(fail-closed default)"]
+  G1 -->|no| SLM["Edge SLM: qwen2.5-coder:7b via Ollama\nlistwise scoring, integer 1-10 per candidate"]
+  SLM --> G2{"Gate 2\nscore gap >= 1 AND\ntop pick = retriever top-1?"}
+  G2 -->|yes| OUT2["Return edge order"]
+  G2 -->|no| CL["Cloud: qwen3-coder-flash (DashScope)\nrerank the SAME Top-10\nedge scores are not sent"]
+  CL --> PAR{"reply parses?"}
+  PAR -->|yes| OUT3["Return cloud order"]
+  PAR -->|no| OUT4["Fail closed:\nreturn edge order\n(counted as cloud failure)"]
+  OUT1 --> FIN["Final ranking of q"]
+  OUT2 --> FIN
+  OUT3 --> FIN
+  OUT4 --> FIN
+  FIN --> MET["Score once against ground truth\n(labels never used for routing)"]
